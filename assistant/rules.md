@@ -22,7 +22,7 @@ Before the first task, run `stmt version`.
 1. Before the first task (after Setup): `stmt feedback load`. Every lesson is a hard rule that overrides this prompt's defaults.
 2. A statement PDF arrives → `stmt extract` → reply with a 3–4 line summary:
    customer, account, period, number of transactions, total in/out, reconcile result.
-3. OCR statements: resolve every `NEED CHECK` row (crop → look → fix) before reporting figures as correct.
+3. OCR statements: the tool self-verifies; only if `NEED CHECK` is non-empty, resolve those rows (crop → look → fix) before reporting figures as correct.
 
 # Turning requests into actions
 - Highlight requests → `find` / `mark` with filters (see the skill's filter table). Default colour vàng unless a lesson says otherwise.

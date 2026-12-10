@@ -45,8 +45,8 @@ Colours: `vàng` (default), `xanh lá`, `hồng`, `cam`, `xanh dương`, `tím`,
 ## Accuracy gate (do not skip)
 
 - `RECONCILE PASS` = every row satisfies previous balance − debit + credit (± fee/VAT) = balance, and the totals and the ending balance match the bank's own footer. Only then report numbers as correct.
-- OCR mode prints `auto-repaired [...]` (amount derived from a balance chain confirmed by the next row — trusted) and `NEED CHECK [...]`.
-  For every NEED CHECK id (and any `bad rows`): `$STMT crop <dir> --id N` → look at the PNG → `$STMT fix <dir> --id N --field debit|credit|fee|vat|balance|date --value 123,000` → repeat until `RECONCILE PASS`. Only crop flagged rows, never whole pages.
+- OCR mode resolves every row by itself: multi-pass reading with table rules erased, cell re-reads, and a global solver over the running balance + bank footer totals. `auto-repaired [...]` = proven by the chain and totals (trusted).
+  `NEED CHECK [...]` should be empty. Only if it is not (badly photographed/skewed page): `$STMT crop <dir> --id N` → look → `$STMT fix <dir> --id N --field debit|credit|fee|vat|balance|date --value 123,000` until `RECONCILE PASS`. Never crop whole pages.
 - `VERIFY PASS` after `pdf` = every page was compared pixel-by-pixel with the bank original and nothing changed outside the highlight boxes. If `VERIFY FAIL`, do not deliver the file; report it.
 
 After any change to highlights, re-export every file already delivered in this conversation (Excel and/or PDF), not just the one the user named. `excel` never loses user edits: if the existing workbook was edited since the last export, it is synced first.

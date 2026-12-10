@@ -116,7 +116,7 @@ def page_grid(page: pymupdf.Page) -> dict | None:
                     hs += [(rr.y0, rr.width, rr.x0, rr.x1), (rr.y1, rr.width, rr.x0, rr.x1)]
                     vs += [(rr.x0, rr.height, rr.y0, rr.y1), (rr.x1, rr.height, rr.y0, rr.y1)]
     if yellow is None:
-        return None
+        return raster_grid(page)  # scanned / photographed page: find the grid in the pixels
     x0, x1, width = yellow.x0, yellow.x1, yellow.width
     scale = width / TEMPLATE[-1]
     vcl = [c for c in _cluster([v for v in vs if x0 - 3 <= v[0] <= x1 + 3], 2.0) if c[1] > 40]
@@ -135,6 +135,55 @@ def page_grid(page: pymupdf.Page) -> dict | None:
             "header_bottom": round(yellow.y1, 2),
             "cols": [round(c, 2) for c in cols],
             "bands": [[round(a, 2), round(b, 2)] for a, b in bands]}
+
+
+def raster_grid(page: pymupdf.Page, dpi: int = 100) -> dict | None:
+    """Grid of an image-only page: yellow header band -> table x-range; dashed rules -> rows.
+
+    A dashed rule has ink in (almost) every 14-px window across the table and is 1-5 px thick;
+    text rows never cover the full width (some columns are always empty)."""
+    import numpy as np
+    pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB)
+    A = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w, 3).astype(np.int16)
+    yel = (A[..., 0] > 170) & (A[..., 1] > 170) & (A[..., 2] < 130)
+    yrows = np.nonzero(yel.sum(1) > 0.3 * pix.w)[0]
+    if len(yrows) < 5:
+        return None
+    runs = np.split(yrows, np.nonzero(np.diff(yrows) > 1)[0] + 1)
+    r = max(runs, key=len)
+    xs = np.nonzero(yel[r[0]:r[-1] + 1].mean(0) > 0.5)[0]
+    if len(xs) < pix.w * 0.5:
+        return None
+    s = 72 / dpi
+    x0p, x1p, hb = int(xs.min()), int(xs.max()), int(r[-1]) + 1
+    gray = A.mean(2)
+    W = 14
+    n = (x1p - x0p) // W
+    lines = []
+    for thr in (245, 235):
+        dark = gray[:, x0p:x0p + n * W] < thr
+        cov = dark.reshape(pix.h, n, W).any(2).mean(1)
+        hit = [y for y in range(hb + 2, pix.h - 5) if cov[y] >= .9]
+        cl = []
+        for y in hit:
+            if cl and y - cl[-1][-1] <= 1:
+                cl[-1].append(y)
+            else:
+                cl.append([y])
+        lines = [sum(c) / len(c) * s for c in cl if len(c) <= 5]
+        if len(lines) >= 2:
+            break
+    if not lines:
+        return None
+    x0, x1, header_bottom = x0p * s, (x1p + 1) * s, hb * s
+    scale = (x1 - x0) / TEMPLATE[-1]
+    bottom = lines[-1]
+    ys = [header_bottom] + [y for y in lines if y < bottom - 1] + [bottom]
+    bands = [(a, b) for a, b in zip(ys, ys[1:]) if b - a >= 4]
+    return {"table": [round(x0, 2), round(r[0] * s, 2), round(x1, 2), round(bottom, 2)],
+            "header_bottom": round(header_bottom, 2),
+            "cols": [round(x0 + off * scale, 2) for off in TEMPLATE],
+            "bands": [[round(a, 2), round(b, 2)] for a, b in bands], "raster": True}
 
 
 # ----------------------------------------------------------------- text sources
@@ -206,13 +255,28 @@ def _ocr_png(png: Path, langs: tuple) -> list[tuple]:
 
 
 def ocr_lines(page: pymupdf.Page, cache: Path, dpi: int = 300, clip: pymupdf.Rect | None = None,
-              langs: tuple = ("vi-VT", "en-US")) -> list[dict]:
-    """OCR of a page (or a clip of it); boxes returned in page coordinates. Cached."""
+              langs: tuple = ("vi-VT", "en-US"), erase: dict | None = None) -> list[dict]:
+    """OCR of a page (or a clip of it); boxes returned in page coordinates. Cached.
+
+    erase = grid -> the table rules are painted white first (on scans a dashed rule touching the top of a
+    digit turns 5 into 3 for any OCR engine)."""
     if cache.exists():
         return json.loads(cache.read_text(encoding="utf-8"))
     png = cache.with_suffix(".png")
-    page.get_pixmap(dpi=dpi, clip=clip).save(png)
+    pix = page.get_pixmap(dpi=dpi, clip=clip)
     r = clip or page.rect
+    if erase:
+        k, w, ox, oy = dpi / 72, 0.9, pix.x, pix.y  # a clip pixmap has a non-zero origin
+        for a, b in erase["bands"]:
+            for y in (a, b):
+                y0, y1 = int((y - w - r.y0) * k), int((y + w - r.y0) * k) + 1
+                if 0 <= y1 and y0 < pix.h:
+                    pix.set_rect(pymupdf.IRect(0, max(y0, 0), pix.w, min(y1, pix.h)) + (ox, oy, ox, oy), (255,) * pix.n)
+        for x in erase["cols"]:
+            x0, x1 = int((x - w - r.x0) * k), int((x + w - r.x0) * k) + 1
+            if 0 <= x1 and x0 < pix.w:
+                pix.set_rect(pymupdf.IRect(max(x0, 0), 0, min(x1, pix.w), pix.h) + (ox, oy, ox, oy), (255,) * pix.n)
+    pix.save(png)
     out = []
     for text, conf, x0, y0, x1, y1 in _ocr_png(png, langs):
         out.append({"t": text.strip(), "conf": round(conf, 3),
@@ -302,16 +366,17 @@ def _ocr_page_job(args) -> int:
     page = pymupdf.open(pdf)[pno]
     ocr_lines(page, Path(cache) / f"p{pno + 1}.json")
     grid = page_grid(page)
-    if grid:
+    if grid and not os.environ.get("PIA_STMT_FAST"):
         for dpi in (600, 900):
             ocr_lines(page, Path(cache) / f"p{pno + 1}_amt{dpi}.json", dpi=dpi, clip=_amount_clip(grid),
-                      langs=("en-US",))
+                      langs=("en-US",), erase=grid if grid.get("raster") else None)
     return pno
 
 
 def prefetch_ocr(pdf: Path, n_pages: int, cache: Path, workers: int = 4) -> None:
     from concurrent.futures import ProcessPoolExecutor
-    todo = [(str(pdf), i, str(cache)) for i in range(n_pages) if not (cache / f"p{i + 1}_amt900.json").exists()]
+    last = "p{}.json" if os.environ.get("PIA_STMT_FAST") else "p{}_amt900.json"
+    todo = [(str(pdf), i, str(cache)) for i in range(n_pages) if not (cache / last.format(i + 1)).exists()]
     if not todo:
         return
     print(f"[ocr] reading {len(todo)} page(s) with {workers} workers (resumable)...", file=sys.stderr, flush=True)
@@ -345,10 +410,11 @@ def extract(pdf: Path, work: Path, force_ocr: bool = False) -> dict:
             continue
         cells = assign(lines, grid, ocr)
         cand = [{k: [] for k in AMOUNT_COLS} for _ in grid["bands"]]
-        if ocr:  # extra high-resolution, digits-only passes over the amount columns
+        if ocr and not os.environ.get("PIA_STMT_FAST"):  # extra high-res digits-only passes (amount columns)
             clip = _amount_clip(grid)
             for dpi in (600, 900):
-                extra = ocr_lines(page, cache / f"p{pno + 1}_amt{dpi}.json", dpi=dpi, clip=clip, langs=("en-US",))
+                extra = ocr_lines(page, cache / f"p{pno + 1}_amt{dpi}.json", dpi=dpi, clip=clip, langs=("en-US",),
+                                  erase=grid if grid.get("raster") else None)
                 for bi, row in enumerate(assign(extra, grid, True)):
                     for ci, k in enumerate(COLS):
                         if k in AMOUNT_COLS:
@@ -360,21 +426,21 @@ def extract(pdf: Path, work: Path, force_ocr: bool = False) -> dict:
                 c[k] = [x for x in (clean_cell(k, p["t"], ocr) for p in ps) if x]
             if not any(c.values()):
                 continue
-            label = " ".join(sum(c.values(), [])).lower()
+            label = strip_accents(" ".join(sum(c.values(), []))).lower()
             amounts = {k: parse_amount(" ".join(c[k]), ocr) for k in AMOUNT_COLS}
             if bi == len(grid["bands"]) - 1:  # last row of a page has no closing line: hug the text
                 ink = max(p["y1"] for row in cells[bi] for p in row)
                 bot = round(min(bot, ink + 3), 2)
             band = {"page": pno + 1, "top": top, "bottom": bot}
-            if "đầu kỳ" in label or "opening balance" in label or "dau ky" in label:
+            if any(k in label for k in ("dau ky", "dau k", "opening", "u ky/open")):
                 opening = next((v for v in amounts.values() if v), None)
                 summary["opening_band"] = band
                 continue
-            if "doanh số" in label or "total volume" in label or "doanh so" in label:
+            if any(k in label for k in ("doanh so", "cong doa", "total vol", "volume")):
                 summary["total_debit"], summary["total_credit"] = amounts["debit"], amounts["credit"]
                 summary["total_band"] = band
                 continue
-            if "cuối kỳ" in label or "ending balance" in label or "cuoi ky" in label:
+            if any(k in label for k in ("cuoi ky", "cuoi k", "ending", "i ky/end")):
                 summary["ending"] = next((v for v in amounts.values() if v), None)
                 summary["ending_band"] = band
                 continue
@@ -400,95 +466,210 @@ def extract(pdf: Path, work: Path, force_ocr: bool = False) -> dict:
                               for k in AMOUNT_COLS}
             txns.append(t)
 
+    # Structural fallback when OCR mangled the footer labels: rows after the last transaction that have
+    # neither a date nor a transaction number are the summary rows (both sides filled = totals, one = ending).
+    while txns and not txns[-1]["date"] and not txns[-1]["cells"]["ref"]:
+        t = txns.pop()
+        if t["debit"] and t["credit"]:
+            summary.setdefault("total_debit", t["debit"])
+            summary.setdefault("total_credit", t["credit"])
+            summary.setdefault("total_band", t["parts"][0])
+        else:
+            summary.setdefault("ending", next((t[k] for k in AMOUNT_COLS if t[k]), None))
+            summary.setdefault("ending_band", t["parts"][0])
     data = {"source": str(pdf), "sha256": sha256(pdf), "mode": mode,
             "header": {**parse_header(header_lines), "pages": doc.page_count},
             "opening": opening, "summary": summary, "pages": pages, "txns": txns}
     if ocr:
         solve_chain(data)
+        reread_cells(doc, data, cache)
+        recover_dates(data)
+        for t in txns:
+            t.pop("_cand", None)
     data["checks"] = run_checks(data)
     return data
 
 
-# ----------------------------------------------------------------- OCR chain solver
-def _variants(prev: Decimal, a: dict) -> list[Decimal]:
-    d, c, f, v = (D(a.get(k)) for k in ("debit", "credit", "fee", "vat"))
-    return [prev - d + c, prev - d + c - f - v, prev - d + c + f - v]
+def reread_cells(doc, data: dict, cache: Path, rounds: int = 2) -> None:
+    """Rows the solver could not prove: re-read each amount cell of them (and their neighbours) at
+    1200 dpi, then solve again. Done by code, so the agent never has to look at images."""
+    for rnd in range(rounds):
+        bad = {i for i, t in enumerate(data["txns"]) if t.get("status") == "check"}
+        if not bad:
+            return
+        todo = sorted({j for i in bad for j in (i - 1, i, i + 1) if 0 <= j < len(data["txns"])})
+        for j in todo:
+            t = data["txns"][j]
+            p = t["parts"][0]
+            g = data["pages"][p["page"] - 1]["grid"]
+            page = doc[p["page"] - 1]
+            for k in AMOUNT_COLS:
+                ci = COLS.index(k)
+                top = p["top"] - (7 if k == "balance" else 1)
+                clip = pymupdf.Rect(g["cols"][ci] + .5, top, g["cols"][ci + 1] - .5, min(p["bottom"], p["top"] + 13))
+                for dpi in ((1200,) if rnd == 0 else (450, 1600)):
+                    cell = ocr_lines(page, cache / f"p{p['page']}_c{j}_{k}_{dpi}.json", dpi=dpi, clip=clip,
+                                     langs=("en-US",), erase=g if g.get("raster") else None)
+                    vals = [parse_amount(x["t"], True) for x in cell]
+                    t["_cand"].setdefault(k, []).extend(v for v in vals if v)
+        solve_chain(data)
 
 
-def _combos(cand: dict) -> list[dict]:
-    """Small cartesian product of candidate readings (most-voted first)."""
-    opts = {}
-    for k in ("debit", "credit", "fee", "vat"):
-        vals = [x for x, _ in Counter(cand.get(k, [])).most_common(3)]
-        opts[k] = vals or [None]
+# ----------------------------------------------------------------- OCR chain solver (global)
+CONFUSE = {"0": "86", "1": "74", "2": "7", "3": "58", "4": "1", "5": "36", "6": "85", "7": "12", "8": "3605", "9": "8"}
+K_STATES = 40
+
+
+def _digit_variants(v: Decimal) -> list[Decimal]:
+    """Single-digit OCR confusions (3<->5<->8, 6<->8, 1<->7...) of an amount."""
+    s = str(abs(v).quantize(Decimal("0.01"))).replace(".", "")
     out = []
-    for d in opts["debit"]:
-        for c in opts["credit"]:
-            for f in opts["fee"]:
-                for v in opts["vat"]:
-                    out.append({"debit": d, "credit": c, "fee": f, "vat": v})
+    for i, ch in enumerate(s[:-2]):  # never the cents
+        for alt in CONFUSE.get(ch, ""):
+            if i == 0 and alt == "0":
+                continue
+            n = Decimal(int(s[:i] + alt + s[i + 1:])) / 100
+            out.append(-n if v < 0 else n)
     return out
 
 
-def _bal_cands(cand: dict) -> list[Decimal]:
-    seen = []
-    for x, _ in Counter(cand.get("balance", [])).most_common():
-        for y in (D(x), -D(x)):  # sign may be lost/added by the dashed line
-            if y not in seen:
-                seen.append(y)
-    return seen
+def _opts(readings: list, variants: bool) -> dict:
+    """value -> score.  readings: list of canonical strings (repeats = votes)."""
+    sc = {}
+    for x, n in Counter(readings).most_common():
+        v = D(x)
+        sc[v] = max(sc.get(v, -99), 0.2 * n)
+    if variants:
+        for v in list(sc):
+            for w in _digit_variants(v):
+                sc.setdefault(w, -1.5)
+    return sc
 
 
-def _fits(prev, t) -> list[tuple]:
-    hits = []
-    for b in _bal_cands(t["_cand"]):
-        for a in _combos(t["_cand"]):
-            if b in _variants(prev, a):
-                hits.append((b, a))
-    return hits
+def _row_options(cand: dict, variants: bool):
+    bal = _opts(cand.get("balance", []), variants)
+    for v in list(bal):  # a '-' glued on/off by the dashed grid line
+        bal.setdefault(-v, bal[v] - 0.3)
+    amts = {}
+    for k in ("debit", "credit", "fee", "vat"):
+        o = _opts(cand.get(k, []), variants and k in ("debit", "credit"))
+        amts[k] = sorted(o.items(), key=lambda kv: -kv[1])[:25] or [(None, 0.0)]
+    combos = []
+    for d, sd in amts["debit"]:
+        for c, sc in amts["credit"]:
+            for f, sf in amts["fee"][:3]:
+                for v, sv in amts["vat"][:3]:
+                    combos.append(({"debit": d, "credit": c, "fee": f, "vat": v}, sd + sc + sf + sv))
+    readonly = [(a, s) for a, s in combos if s >= 0]  # combos built only from actual readings
+    return bal, combos, readonly
 
 
-def solve_chain(data: dict) -> None:
-    """Pick, per row, the OCR readings that make the running balance reconcile.
+def _nets(a: dict) -> list[Decimal]:
+    d, c, f, v = (a[k] or Decimal(0) for k in ("debit", "credit", "fee", "vat"))
+    return list(dict.fromkeys([-d + c, -d + c - f - v, -d + c + f - v]))
 
-    status: ok (readings agree) | auto (repaired from the balance chain, confirmed by the next row)
-            | check (could not be proven -> agent must look at the crop and `fix`)."""
-    prev = D(data["opening"])
+
+def solve_chain(data: dict, variants: bool = True) -> None:
+    """Global beam search over the running-balance chain.
+
+    Each row is explained by one of:
+      A  balance reading + amount readings reconcile exactly with the previous balance  (ok / auto if a
+         digit-confusion variant was needed)
+      B  balance unreadable -> computed from readings          (auto)
+      C  amount unreadable  -> computed from balance difference (auto)
+    B/C need a confirmed (A) row before AND after, so a repair is always proven by real readings on both
+    sides; never two unproven rows in a row. The final balance must equal the bank's ending balance.
+    Rows that cannot be explained get status 'check'."""
     txns = data["txns"]
+    ending = D(data["summary"]["ending"]) if data["summary"].get("ending") else None
+    start = D(data["opening"]) if data.get("opening") else None
+    if start is None:
+        return
+    tot_d = D(data["summary"]["total_debit"]) if data["summary"].get("total_debit") else None
+    tot_c = D(data["summary"]["total_credit"]) if data["summary"].get("total_credit") else None
+    # state: (balance, last_confirmed, sum_debit, sum_credit) -> (score, path)
+    states = {(start, True, Decimal(0), Decimal(0)): (0.0, [])}
     for i, t in enumerate(txns):
-        hits = _fits(prev, t)
-        nxt = txns[i + 1] if i + 1 < len(txns) else None
-        if hits:
-            b, a = hits[0]
-            if len({h[0] for h in hits}) > 1 and nxt:  # ambiguous: let the next row decide
-                b, a = next(((b2, a2) for b2, a2 in hits if _fits(b2, nxt)), hits[0])
-            t.update({k: (str(a[k]) if a[k] is not None else None) for k in a})
-            t["balance"], t["status"] = str(b), "ok"
+        bal, combos, readonly = _row_options(t.get("_cand", {}), variants)
+        has_fee = bool(t["_cand"].get("fee") or t["_cand"].get("vat"))
+        nxt = {}
+
+        def push(b, conf, a, score, path):
+            key = (b, conf, sd + (a["debit"] or 0), sc + (a["credit"] or 0))
+            if key not in nxt or nxt[key][0] < score:
+                nxt[key] = (score, path)
+
+        for (prev, conf, sd, sc), (score, path) in states.items():
+            for a, sa in combos:
+                for net in _nets(a):
+                    b = prev + net
+                    if b in bal:
+                        push(b, True, a, score + sa + bal[b], path + [("A", b, a, sa < 0 or bal[b] < 0)])
+            if conf:
+                for a, sa in readonly[:6]:
+                    if a["debit"] is not None or a["credit"] is not None or has_fee:
+                        b = prev + _nets(a)[1 if has_fee else 0]
+                        push(b, False, a, score + sa - 2.0, path + [("B", b, a, True)])
+                if not has_fee:
+                    for b, sb in bal.items():
+                        delta = prev - b
+                        if delta != 0 and sb > -1:  # real reading (or its sign flip), never a digit variant
+                            a = {"debit": delta if delta > 0 else None, "credit": -delta if delta < 0 else None,
+                                 "fee": None, "vat": None}
+                            push(b, False, a, score + sb - 2.0, path + [("C", b, a, True)])
+        if not nxt:  # nothing explains this row: keep the best reading, flag it, restart the chain here
+            b = max(bal, key=bal.get) if bal else None
+            best = max(states.values(), key=lambda s: s[0])
+            a = readonly[0][0] if readonly else {"debit": None, "credit": None, "fee": None, "vat": None}
+            bk = max(states, key=lambda k: states[k][0])
+            nxt = {(b if b is not None else Decimal(0), True, bk[2] + D(a.get("debit")), bk[3] + D(a.get("credit")))
+                   : (best[0] - 10, best[1] + [("X", b, a, True)])}
+        states = dict(sorted(nxt.items(), key=lambda kv: -kv[1][0])[:K_STATES])
+
+    def good(k, strict):
+        return k[1] and (ending is None or k[0] == ending) and (not strict or (
+            (tot_d is None or k[2] == tot_d) and (tot_c is None or k[3] == tot_c)))
+    finals = [(k, v) for k, v in states.items() if good(k, True)]
+    proven = bool(finals)
+    if not finals:
+        finals = [(k, v) for k, v in states.items() if good(k, False)] or list(states.items())
+    _, (_, path) = max(finals, key=lambda kv: kv[1][0])
+    for t, (kind, b, a, fixed) in zip(txns, path):
+        for k in ("debit", "credit", "fee", "vat"):
+            t[k] = None if a.get(k) is None else str(Decimal(a[k]).quantize(Decimal("0.01")))
+        t["balance"] = None if b is None else str(Decimal(b).quantize(Decimal("0.01")))
+        t["status"] = "check" if kind == "X" or (fixed and not proven) else ("ok" if kind == "A" and not fixed else "auto")
+
+
+def recover_dates(data: dict) -> None:
+    """Missing date: same date on both neighbours, or the T24 reference FTyyDDD (year + day-of-year)
+    when it falls between the neighbours' dates."""
+    from datetime import date, timedelta
+    txns = data["txns"]
+
+    def key(s):
+        return (s[6:], s[3:5], s[:2]) if s else None
+    for i, t in enumerate(txns):
+        if t.get("date"):
+            continue
+        prev = next((x["date"] for x in reversed(txns[:i]) if x.get("date")), None)
+        nxt = next((x["date"] for x in txns[i + 1:] if x.get("date")), None)
+        guess = None
+        if prev and prev == nxt:
+            guess = prev
+        m = re.match(r"[A-Z]{2,3}(\d{2})(\d{3})", "".join(t["cells"].get("ref", [])))
+        if guess is None and m:
+            d = date(2000 + int(m.group(1)), 1, 1) + timedelta(days=int(m.group(2)) - 1)
+            g = d.strftime("%d/%m/%Y")
+            if (not prev or key(prev) <= key(g)) and (not nxt or key(g) <= key(nxt)):
+                guess = g
+        if guess:
+            t["date"] = guess
+            t["cells"]["date"] = [guess]
+            if t.get("status") == "ok":
+                t["status"] = "auto"
         else:
-            # balance proven by the next row -> amount = difference
-            proven = next((b for b in _bal_cands(t["_cand"]) if nxt and _fits(b, nxt)), None)
-            if proven is not None:
-                delta = prev - proven
-                side = "debit" if delta > 0 else "credit"
-                for k in ("debit", "credit"):
-                    t[k] = str(abs(delta)) if k == side else None
-                if t.get("fee") or t.get("vat"):  # fee rows: keep fee/vat, no auto amount
-                    t["debit"] = t["credit"] = None
-                    t["status"] = "check"
-                else:
-                    t["status"] = "auto"
-                t["balance"] = str(proven)
-            elif nxt is None and data["summary"].get("ending"):
-                t["balance"], t["status"] = data["summary"]["ending"], "check"
-            else:
-                # amount looks fine but balance unreadable -> compute it, verify with next row
-                a = _combos(t["_cand"])[0]
-                b = _variants(prev, a)[0]
-                ok = bool(nxt and _fits(b, nxt)) and (a["debit"] or a["credit"])
-                t.update({k: a[k] for k in a})
-                t["balance"], t["status"] = str(b), ("auto" if ok else "check")
-        prev = D(t["balance"])
-        t.pop("_cand", None)
+            t["status"] = "check"
 
 
 def parse_header(lines: list[dict]) -> dict:
@@ -556,5 +737,10 @@ def run_checks(data: dict, corrections: dict | None = None) -> dict:
         res["total_credit_ok"] = D(s["total_credit"]) == tot_c
     if s.get("ending") is not None:
         res["ending_ok"] = D(s["ending"]) == prev
+    if not data["txns"]:
+        bad.append({"id": 0, "why": "no transactions found (layout not recognised)"})
+    if data.get("opening") is None:
+        bad.append({"id": 0, "why": "opening balance not found"})
+    res["rows_bad"] = bad
     res["ok"] = not bad and all(res.get(k, True) for k in ("total_debit_ok", "total_credit_ok", "ending_ok"))
     return res
